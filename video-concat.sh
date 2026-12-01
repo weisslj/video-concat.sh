@@ -27,11 +27,14 @@ intro=$(mktemp --suffix=.mp4)
 inputs=()
 filter=()
 streams=()
+title_files=()
 i=0
 echo "step [1/3] analyze audio"
 for file in "$@"; do
     echo -ne "file $((i+1)) / $#\r"
-    title=$(echo "$file" | sed 's/\..*$//' | tr '/' '\n' | fold -s -w40)
+    title=$(basename -- "$file")
+    title=${title%.*}
+    title=$(printf '%s\n' "$title" | fold -s -w40)
 
     has_audio=$(ffprobe -v error -select_streams a -show_entries stream=codec_type -of csv=p=0 "$file" | grep -q audio && echo yes || echo no)
     if [ "$has_audio" != yes ] ; then
@@ -44,7 +47,12 @@ for file in "$@"; do
     # the intro to avoid adding a small audio delay at every boundary.
     inputs+=(-i "$intro")
     filter+=("[$((i*2)):a]atrim=duration=$INTRO_DURATION,asetpts=PTS-STARTPTS[aintro$i];")
-    filter+=("[$((i*2)):v]drawtext=text='$title':fontcolor=white:fontsize=$FONTSIZE:x=(w-text_w)/2:y=(h-text_h)/2[vtitle$i];")
+    # Use a text file so punctuation and percent signs in filenames cannot
+    # be interpreted as drawtext options or expansion sequences.
+    title_file=$(mktemp)
+    title_files+=("$title_file")
+    printf '%s\n' "$title" > "$title_file"
+    filter+=("[$((i*2)):v]drawtext=textfile=$title_file:expansion=none:fontcolor=white:fontsize=$FONTSIZE:x=(w-text_w)/2:y=(h-text_h)/2[vtitle$i];")
 
     inputs+=(-i "$file")
 
@@ -91,3 +99,4 @@ cmd=(ffmpeg "${inputs[@]}" -filter_complex_script "$filter_complex_script" -map 
 "${cmd[@]}"
 rm -f "$intro"
 rm -f "$filter_complex_script"
+rm -f "${title_files[@]}"
