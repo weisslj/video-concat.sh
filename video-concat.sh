@@ -7,6 +7,7 @@
 # - rotation of videos (portrait vs landscape) is respected
 
 set -e
+set -o pipefail
 
 if [ "$#" -lt 1 ]; then
     echo "Usage: OUTPUT=out.mp4 $0 in1.mp4 in2.mp4 ..."
@@ -68,7 +69,14 @@ for file in "$@"; do
     fi
     filter+=("[$((i*2+1)):v]setpts=PTS-STARTPTS,fps=$FRAMERATE,scale=$FRESOLUTION:force_original_aspect_ratio=decrease,pad=$FRESOLUTION:(ow-iw)/2:(oh-ih)/2,setsar=1[v$i];")
 
-    loudnorm_json=$(ffmpeg -i "$file" -hide_banner -nostats -filter:a loudnorm=print_format=json -vn -sn -f null /dev/null 2>&1 | sed -n '/^{/,$p')
+    if ! loudnorm_json=$(ffmpeg -hide_banner -nostats -v info -i "$file" -filter:a loudnorm=print_format=json -vn -sn -f null - 2>&1 | sed -n '/^{/,/^}/p'); then
+        echo "Audio analysis failed: $file" >&2
+        exit 1
+    fi
+    if ! jq -e '[.input_i, .input_tp, .input_lra, .input_thresh, .target_offset] | all(.[]; type == "string")' <<< "$loudnorm_json" >/dev/null; then
+        echo "Missing or invalid loudnorm measurements: $file" >&2
+        exit 1
+    fi
     input_i=$(echo "$loudnorm_json" | jq -r .input_i)
     input_tp=$(echo "$loudnorm_json" | jq -r .input_tp)
     input_lra=$(echo "$loudnorm_json" | jq -r .input_lra)
