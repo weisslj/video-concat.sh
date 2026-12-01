@@ -40,11 +40,25 @@ for file in "$@"; do
         continue
     fi
 
+    # Concat uses the longest stream in each segment. Trim AAC padding from
+    # the intro to avoid adding a small audio delay at every boundary.
     inputs+=(-i "$intro")
+    filter+=("[$((i*2)):a]atrim=duration=$INTRO_DURATION,asetpts=PTS-STARTPTS[aintro$i];")
     filter+=("[$((i*2)):v]drawtext=text='$title':fontcolor=white:fontsize=$FONTSIZE:x=(w-text_w)/2:y=(h-text_h)/2[vtitle$i];")
 
     inputs+=(-i "$file")
-    filter+=("[$((i*2+1)):v]fps=$FRAMERATE,scale=$FRESOLUTION:force_original_aspect_ratio=decrease,pad=$FRESOLUTION:(ow-iw)/2:(oh-ih)/2,setsar=1[v$i];")
+
+    # Use the video stream duration, not the container duration (which may
+    # include longer audio). Fall back to container metadata if unavailable.
+    video_duration=$(ffprobe -v error -select_streams v:0 -show_entries stream=duration -of default=noprint_wrappers=1:nokey=1 "$file")
+    if [[ ! "$video_duration" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+        video_duration=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$file")
+    fi
+    if [[ ! "$video_duration" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+        echo "Cannot determine video duration: $file" >&2
+        exit 1
+    fi
+    filter+=("[$((i*2+1)):v]setpts=PTS-STARTPTS,fps=$FRAMERATE,scale=$FRESOLUTION:force_original_aspect_ratio=decrease,pad=$FRESOLUTION:(ow-iw)/2:(oh-ih)/2,setsar=1[v$i];")
 
     loudnorm_json=$(ffmpeg -i "$file" -hide_banner -nostats -filter:a loudnorm=print_format=json -vn -sn -f null /dev/null 2>&1 | sed -n '/^{/,$p')
     input_i=$(echo "$loudnorm_json" | jq -r .input_i)
@@ -58,8 +72,10 @@ for file in "$@"; do
         af=anull
     fi
 
-    filter+=("[$((i*2+1)):a]$af[a$i];")
-    streams+=("[vtitle$i][$((i*2)):a] [v$i][a$i]")
+    # Pad short soundtracks with silence and trim longer soundtracks to
+    # the video duration. Reset timestamps for each concat segment.
+    filter+=("[$((i*2+1)):a]$af,apad,atrim=duration=$video_duration,asetpts=PTS-STARTPTS[a$i];")
+    streams+=("[vtitle$i][aintro$i] [v$i][a$i]")
     i=$((i+1))
 done
 echo
