@@ -40,7 +40,7 @@ for file in "$@"; do
     has_audio=$(ffprobe -v error -select_streams a -show_entries stream=codec_type -of csv=p=0 "$file" | grep -q audio && echo yes || echo no)
     if [ "$has_audio" != yes ] ; then
         # if no audio, then likely some broken short snippet, so skip
-        echo >2 skip $file
+        echo "Skipping video without audio: $file" >&2
         continue
     fi
 
@@ -95,6 +95,11 @@ for file in "$@"; do
     i=$((i+1))
 done
 echo
+
+if (( i == 0 )); then
+    echo "No videos with audio to concatenate" >&2
+    exit 1
+fi
 
 echo "step [2/3] create intro"
 ffmpeg -f lavfi -i "color=black:s=$RESOLUTION:r=$FRAMERATE:d=$INTRO_DURATION" -f lavfi -i "anullsrc=channel_layout=stereo:sample_rate=44100:d=$INTRO_DURATION" -shortest -c:v libx264 -c:a aac -y "$intro"
