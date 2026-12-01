@@ -10,7 +10,7 @@ set -e
 set -o pipefail
 
 if [ "$#" -lt 1 ]; then
-    echo "Usage: OUTPUT=out.mp4 $0 in1.mp4 in2.mp4 ..."
+    echo "Usage: OUTPUT=out.mp4 [SKIPPED=skipped.txt] $0 in1.mp4 in2.mp4 ..."
     exit 1
 fi
 
@@ -24,6 +24,19 @@ fi
 
 FRESOLUTION=${RESOLUTION/x/:}
 
+skip_file() {
+    local file=$1 reason=$2
+    echo "Skipping $file: $reason" >&2
+    if [[ -n "${SKIPPED:-}" ]]; then
+        printf '%s\n' "$file" >> "$SKIPPED"
+    fi
+}
+
+# Start each run with an empty list; do not create one unless requested.
+if [[ -n "${SKIPPED:-}" ]]; then
+    : > "$SKIPPED"
+fi
+
 workdir=$(mktemp -d)
 trap 'rm -rf -- "$workdir"' EXIT
 intro="$workdir/intro.mp4"
@@ -31,51 +44,54 @@ inputs=()
 filter=()
 streams=()
 i=0
+attempt=0
 echo "step [1/3] analyze audio"
 for file in "$@"; do
-    echo -ne "file $((i+1)) / $#\r"
-    title=$(basename -- "$file")
-    title=${title%.*}
-    title=$(printf '%s\n' "$title" | fold -s -w40)
+    attempt=$((attempt + 1))
+    echo -ne "file $attempt / $#\r"
 
-    has_audio=$(ffprobe -v error -select_streams a -show_entries stream=codec_type -of csv=p=0 "$file" | grep -q audio && echo yes || echo no)
-    if [ "$has_audio" != yes ] ; then
-        # if no audio, then likely some broken short snippet, so skip
-        echo "Skipping video without audio: $file" >&2
+    if [[ ! -f "$file" || ! -r "$file" ]]; then
+        skip_file "$file" "not a readable regular file"
         continue
     fi
 
-    # Concat uses the longest stream in each segment. Trim AAC padding from
-    # the intro to avoid adding a small audio delay at every boundary.
-    inputs+=(-i "$intro")
-    filter+=("[$((i*2)):a]atrim=duration=$INTRO_DURATION,asetpts=PTS-STARTPTS[aintro$i];")
-    # Use a text file so punctuation and percent signs in filenames cannot
-    # be interpreted as drawtext options or expansion sequences.
-    title_file="$workdir/title$i.txt"
-    printf '%s\n' "$title" > "$title_file"
-    filter+=("[$((i*2)):v]drawtext=textfile=$title_file:expansion=none:fontcolor=white:fontsize=$FONTSIZE:x=(w-text_w)/2:y=(h-text_h)/2[vtitle$i];")
+    if ! video_streams=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_type -of csv=p=0 "$file"); then
+        skip_file "$file" "cannot probe video stream"
+        continue
+    fi
+    if [[ -z "$video_streams" ]]; then
+        skip_file "$file" "no video stream"
+        continue
+    fi
 
-    inputs+=(-i "$file")
+    if ! audio_streams=$(ffprobe -v error -select_streams a -show_entries stream=codec_type -of csv=p=0 "$file"); then
+        skip_file "$file" "cannot probe audio streams"
+        continue
+    fi
+    if [[ -z "$audio_streams" ]]; then
+        # If there is no audio, it is likely an incomplete short snippet.
+        skip_file "$file" "no audio stream"
+        continue
+    fi
 
     # Use the video stream duration, not the container duration (which may
     # include longer audio). Fall back to container metadata if unavailable.
-    video_duration=$(ffprobe -v error -select_streams v:0 -show_entries stream=duration -of default=noprint_wrappers=1:nokey=1 "$file")
+    video_duration=$(ffprobe -v error -select_streams v:0 -show_entries stream=duration -of default=noprint_wrappers=1:nokey=1 "$file") || video_duration=
     if [[ ! "$video_duration" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
-        video_duration=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$file")
+        video_duration=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$file") || video_duration=
     fi
     if [[ ! "$video_duration" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
-        echo "Cannot determine video duration: $file" >&2
-        exit 1
+        skip_file "$file" "cannot determine video duration"
+        continue
     fi
-    filter+=("[$((i*2+1)):v]setpts=PTS-STARTPTS,fps=$FRAMERATE,scale=$FRESOLUTION:force_original_aspect_ratio=decrease,pad=$FRESOLUTION:(ow-iw)/2:(oh-ih)/2,setsar=1[v$i];")
 
     if ! loudnorm_json=$(ffmpeg -hide_banner -nostats -v info -i "$file" -filter:a loudnorm=I=-23:LRA=7:TP=-2:print_format=json -vn -sn -f null - 2>&1 | sed -n '/^{/,/^}/p'); then
-        echo "Audio analysis failed: $file" >&2
-        exit 1
+        skip_file "$file" "audio analysis failed"
+        continue
     fi
     if ! jq -e '[.input_i, .input_tp, .input_lra, .input_thresh, .target_offset] | all(.[]; type == "string")' <<< "$loudnorm_json" >/dev/null; then
-        echo "Missing or invalid loudnorm measurements: $file" >&2
-        exit 1
+        skip_file "$file" "missing or invalid loudnorm measurements"
+        continue
     fi
     input_i=$(echo "$loudnorm_json" | jq -r .input_i)
     input_tp=$(echo "$loudnorm_json" | jq -r .input_tp)
@@ -83,11 +99,33 @@ for file in "$@"; do
     input_thresh=$(echo "$loudnorm_json" | jq -r .input_thresh)
     target_offset=$(echo "$loudnorm_json" | jq -r .target_offset)
     af=loudnorm=i=-23.0:lra=7.0:tp=-2.0:offset=$target_offset:measured_i=$input_i:measured_lra=$input_lra:measured_tp=$input_tp:measured_thresh=$input_thresh:linear=true
-    # skip normalization if partly invalid ("inf")
+    # Skip normalization if partly invalid ("inf").
     if echo "$af" | grep -q inf ; then
         af=anull
     fi
 
+    if ! title=$(basename -- "$file"); then
+        skip_file "$file" "cannot read filename"
+        continue
+    fi
+    title=${title%.*}
+    if ! title=$(printf '%s\n' "$title" | fold -s -w40); then
+        skip_file "$file" "cannot format title"
+        continue
+    fi
+    title_file="$workdir/title$i.txt"
+    if ! printf '%s\n' "$title" > "$title_file"; then
+        skip_file "$file" "cannot write title file"
+        continue
+    fi
+
+    # Only add inputs and filters after the file has passed all checks.
+    # Concat uses the longest stream in each segment. Trim AAC padding from
+    # the intro to avoid adding a small audio delay at every boundary.
+    inputs+=(-i "$intro" -i "$file")
+    filter+=("[$((i*2)):a]atrim=duration=$INTRO_DURATION,asetpts=PTS-STARTPTS[aintro$i];")
+    filter+=("[$((i*2)):v]drawtext=textfile=$title_file:expansion=none:fontcolor=white:fontsize=$FONTSIZE:x=(w-text_w)/2:y=(h-text_h)/2[vtitle$i];")
+    filter+=("[$((i*2+1)):v]setpts=PTS-STARTPTS,fps=$FRAMERATE,scale=$FRESOLUTION:force_original_aspect_ratio=decrease,pad=$FRESOLUTION:(ow-iw)/2:(oh-ih)/2,setsar=1[v$i];")
     # Pad short soundtracks with silence and trim longer soundtracks to
     # the video duration. Reset timestamps for each concat segment.
     filter+=("[$((i*2+1)):a]$af,apad,atrim=duration=$video_duration,asetpts=PTS-STARTPTS[a$i];")
