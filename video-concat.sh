@@ -69,7 +69,7 @@ for file in "$@"; do
     fi
     filter+=("[$((i*2+1)):v]setpts=PTS-STARTPTS,fps=$FRAMERATE,scale=$FRESOLUTION:force_original_aspect_ratio=decrease,pad=$FRESOLUTION:(ow-iw)/2:(oh-ih)/2,setsar=1[v$i];")
 
-    if ! loudnorm_json=$(ffmpeg -hide_banner -nostats -v info -i "$file" -filter:a loudnorm=print_format=json -vn -sn -f null - 2>&1 | sed -n '/^{/,/^}/p'); then
+    if ! loudnorm_json=$(ffmpeg -hide_banner -nostats -v info -i "$file" -filter:a loudnorm=I=-23:LRA=7:TP=-2:print_format=json -vn -sn -f null - 2>&1 | sed -n '/^{/,/^}/p'); then
         echo "Audio analysis failed: $file" >&2
         exit 1
     fi
