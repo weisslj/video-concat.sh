@@ -24,11 +24,12 @@ fi
 
 FRESOLUTION=${RESOLUTION/x/:}
 
-intro=$(mktemp --suffix=.mp4)
+workdir=$(mktemp -d)
+trap 'rm -rf -- "$workdir"' EXIT
+intro="$workdir/intro.mp4"
 inputs=()
 filter=()
 streams=()
-title_files=()
 i=0
 echo "step [1/3] analyze audio"
 for file in "$@"; do
@@ -50,8 +51,7 @@ for file in "$@"; do
     filter+=("[$((i*2)):a]atrim=duration=$INTRO_DURATION,asetpts=PTS-STARTPTS[aintro$i];")
     # Use a text file so punctuation and percent signs in filenames cannot
     # be interpreted as drawtext options or expansion sequences.
-    title_file=$(mktemp)
-    title_files+=("$title_file")
+    title_file="$workdir/title$i.txt"
     printf '%s\n' "$title" > "$title_file"
     filter+=("[$((i*2)):v]drawtext=textfile=$title_file:expansion=none:fontcolor=white:fontsize=$FONTSIZE:x=(w-text_w)/2:y=(h-text_h)/2[vtitle$i];")
 
@@ -106,10 +106,7 @@ ffmpeg -f lavfi -i "color=black:s=$RESOLUTION:r=$FRAMERATE:d=$INTRO_DURATION" -f
 
 echo "step [3/3] encode video"
 filter_complex="${filter[*]} ${streams[*]} concat=n=$((i*2)):v=1:a=1[v][a]"
-filter_complex_script=$(mktemp)
+filter_complex_script="$workdir/filter.txt"
 echo "$filter_complex" > "$filter_complex_script"
 cmd=(ffmpeg "${inputs[@]}" -filter_complex_script "$filter_complex_script" -map "[v]" -map "[a]" $FFMPEG_VIDEO_OPTIONS $FFMPEG_AUDIO_OPTIONS "$OUTPUT")
 "${cmd[@]}"
-rm -f "$intro"
-rm -f "$filter_complex_script"
-rm -f "${title_files[@]}"
