@@ -163,12 +163,15 @@ for file in "$@"; do
         af=anull
     fi
 
-    if ! title=$(basename -- "$file"); then
-        skip_file "$file" "cannot read filename"
-        continue
+    # Include relative directory names as separate lines in the intro.
+    # Remove only the filename extension, not dots in parent directories.
+    title=$file
+    filename=${file##*/}
+    if [[ "$filename" == *.* ]]; then
+        title=${title%.*}
     fi
-    title=${title%.*}
-    if ! title=$(printf '%s\n' "$title" | fold -s -w40); then
+    title=${title#./}
+    if ! title=$(printf '%s\n' "$title" | tr '/' '\n' | fold -s -w40); then
         skip_file "$file" "cannot format title"
         continue
     fi
