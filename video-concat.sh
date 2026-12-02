@@ -10,7 +10,7 @@ set -e
 set -o pipefail
 
 if [ "$#" -lt 1 ]; then
-    echo "Usage: OUTPUT=out.mp4 [SKIPPED=skipped.txt] $0 in1.mp4 in2.mp4 ..."
+    echo "Usage: OUTPUT=out.mp4 [BATCH_SIZE=10] [SKIPPED=skipped.txt] $0 in1.mp4 in2.mp4 ..."
     exit 1
 fi
 
@@ -21,6 +21,12 @@ fi
 : "${RESOLUTION:=1920x1080}"
 : "${FRAMERATE:=30}"
 : "${FONTSIZE:=100}"
+: "${BATCH_SIZE:=10}"
+
+if [[ ! "$BATCH_SIZE" =~ ^[1-9][0-9]*$ ]]; then
+    echo "BATCH_SIZE must be a positive integer" >&2
+    exit 1
+fi
 
 FRESOLUTION=${RESOLUTION/x/:}
 
@@ -37,15 +43,68 @@ if [[ -n "${SKIPPED:-}" ]]; then
     : > "$SKIPPED"
 fi
 
+# Keep large intermediate files on the same filesystem as the output,
+# rather than filling the root filesystem when the inputs live on EBS.
+output_dir=$(dirname -- "$OUTPUT")
+partdir=$(mktemp -d "$output_dir/.video-concat.XXXXXXXX")
 workdir=$(mktemp -d)
-trap 'rm -rf -- "$workdir"' EXIT
+cleanup() {
+    local status=$?
+    rm -rf -- "$workdir"
+    if (( status == 0 )); then
+        rm -rf -- "$partdir"
+    else
+        echo "Intermediate batches retained in: $partdir" >&2
+    fi
+}
+trap cleanup EXIT
 intro="$workdir/intro.mp4"
+
+if [[ -e "$OUTPUT" ]]; then
+    echo "Output already exists: $OUTPUT" >&2
+    exit 1
+fi
+
 inputs=()
 filter=()
 streams=()
 i=0
 attempt=0
-echo "step [1/3] analyze audio"
+batch=0
+processed=0
+
+encode_batch() {
+    (( i > 0 )) || return 0
+
+    local part filter_complex
+    printf -v part '%s/part-%06d.mkv' "$partdir" "$batch"
+    filter_complex="${filter[*]} ${streams[*]} concat=n=$((i*2)):v=1:a=1[v][a]"
+    printf '%s\n' "$filter_complex" > "$workdir/filter.txt"
+
+    echo "Encoding batch $((batch+1)) ($i clips, $processed already completed)"
+    # FLAC avoids introducing independent AAC encoder delay at every batch
+    # boundary. AAC is encoded just once after joining the batches.
+    ffmpeg -filter_complex_threads 1 "${inputs[@]}" -filter_complex_script "$workdir/filter.txt" \
+        -map '[v]' -map '[a]' $FFMPEG_VIDEO_OPTIONS -pix_fmt yuv420p \
+        -c:a flac -ar 44100 -ac 2 "$part"
+
+    # Entries are relative to the concat list, so spaces and quotes in the
+    # output directory never need to be escaped in FFmpeg's file syntax.
+    printf 'file part-%06d.mkv\n' "$batch" >> "$partdir/list.txt"
+    processed=$((processed+i))
+    batch=$((batch+1))
+    inputs=()
+    filter=()
+    streams=()
+    i=0
+}
+
+echo "step [1/3] create intro"
+ffmpeg -f lavfi -i "color=black:s=$RESOLUTION:r=$FRAMERATE:d=$INTRO_DURATION" \
+    -f lavfi -i "anullsrc=channel_layout=stereo:sample_rate=44100:d=$INTRO_DURATION" \
+    -shortest -c:v libx264 -pix_fmt yuv420p -c:a aac -y "$intro"
+
+echo "step [2/3] analyze and encode batches"
 for file in "$@"; do
     attempt=$((attempt + 1))
     echo -ne "file $attempt / $#\r"
@@ -113,7 +172,7 @@ for file in "$@"; do
         skip_file "$file" "cannot format title"
         continue
     fi
-    title_file="$workdir/title$i.txt"
+    title_file="$workdir/title-$attempt.txt"
     if ! printf '%s\n' "$title" > "$title_file"; then
         skip_file "$file" "cannot write title file"
         continue
@@ -122,7 +181,7 @@ for file in "$@"; do
     # Only add inputs and filters after the file has passed all checks.
     # Concat uses the longest stream in each segment. Trim AAC padding from
     # the intro to avoid adding a small audio delay at every boundary.
-    inputs+=(-i "$intro" -i "$file")
+    inputs+=(-threads 1 -i "$intro" -threads 1 -i "$file")
     filter+=("[$((i*2)):a]atrim=duration=$INTRO_DURATION,asetpts=PTS-STARTPTS[aintro$i];")
     filter+=("[$((i*2)):v]drawtext=textfile=$title_file:expansion=none:fontcolor=white:fontsize=$FONTSIZE:x=(w-text_w)/2:y=(h-text_h)/2[vtitle$i];")
     filter+=("[$((i*2+1)):v]setpts=PTS-STARTPTS,fps=$FRAMERATE,scale=$FRESOLUTION:force_original_aspect_ratio=decrease,pad=$FRESOLUTION:(ow-iw)/2:(oh-ih)/2,setsar=1[v$i];")
@@ -131,20 +190,25 @@ for file in "$@"; do
     filter+=("[$((i*2+1)):a]$af,apad,atrim=duration=$video_duration,asetpts=PTS-STARTPTS[a$i];")
     streams+=("[vtitle$i][aintro$i] [v$i][a$i]")
     i=$((i+1))
+    if (( i == BATCH_SIZE )); then
+        encode_batch
+    fi
 done
 echo
 
-if (( i == 0 )); then
+encode_batch
+
+if (( processed == 0 )); then
     echo "No videos with audio to concatenate" >&2
     exit 1
 fi
 
-echo "step [2/3] create intro"
-ffmpeg -f lavfi -i "color=black:s=$RESOLUTION:r=$FRAMERATE:d=$INTRO_DURATION" -f lavfi -i "anullsrc=channel_layout=stereo:sample_rate=44100:d=$INTRO_DURATION" -shortest -c:v libx264 -c:a aac -y "$intro"
+echo "step [3/3] join $batch batches"
+# The H.264 bitstream is copied; only the concatenated FLAC audio is
+# encoded to AAC, with a single encoder delay for the entire output.
+ffmpeg -f concat -safe 0 -i "$partdir/list.txt" -map 0:v:0 -map 0:a:0 \
+    -c:v copy -c:a aac -b:a 128k $FFMPEG_AUDIO_OPTIONS \
+    -af 'aresample=async=1000:first_pts=0' -movflags +faststart "$partdir/final.mp4"
 
-echo "step [3/3] encode video"
-filter_complex="${filter[*]} ${streams[*]} concat=n=$((i*2)):v=1:a=1[v][a]"
-filter_complex_script="$workdir/filter.txt"
-echo "$filter_complex" > "$filter_complex_script"
-cmd=(ffmpeg "${inputs[@]}" -filter_complex_script "$filter_complex_script" -map "[v]" -map "[a]" $FFMPEG_VIDEO_OPTIONS $FFMPEG_AUDIO_OPTIONS "$OUTPUT")
-"${cmd[@]}"
+# Publish only a completely written output; both paths are on the same volume.
+mv -- "$partdir/final.mp4" "$OUTPUT"
